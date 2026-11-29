@@ -1,0 +1,92 @@
+name: Build libarchive Windows x64 candidate
+on:
+  workflow_dispatch:
+concurrency:
+  group: libarchive-candidate-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      VCPKG_BINARY_SOURCES: clear
+      VCPKG_DISABLE_METRICS: '1'
+    steps:
+      - name: Build pinned public sources (no repository checkout)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Native { param([string]$Exe,[string[]]$Argv) & $Exe @Argv; if($LASTEXITCODE -ne 0){throw "$Exe failed: $LASTEXITCODE"} }
+          $version = '3.8.11'
+          $sourceSha = '647cd02966d99033498955d9f6227cffa6e83899acc11b50afaaea3cbe8861bc'
+          $sourceCommit = '03036ffa409a2aa1c5bbad35be2202641a040fda'
+          $vcpkgCommit = '9eec002df1cd109f8f104cd966a763daf9751489'
+          $root = Join-Path $env:RUNNER_TEMP 'libarchive-candidate'
+          $out = Join-Path $env:RUNNER_TEMP 'libarchive-review'
+          $v = Join-Path $root 'vcpkg'
+          $zip = Join-Path $root "libarchive-$version.zip"
+          $src = Join-Path $root "libarchive-$version"
+          $build = Join-Path $root 'build'
+          New-Item -ItemType Directory -Path $root,$out,$v -ErrorAction Stop | Out-Null
+          $url = "https://github.com/libarchive/libarchive/releases/download/v$version/libarchive-$version.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne $sourceSha){throw 'Upstream source digest mismatch'}
+          Expand-Archive -LiteralPath $zip -DestinationPath $root
+          if (-not (Test-Path -LiteralPath "$src\CMakeLists.txt")){throw 'Unexpected source layout'}
+          Native git @('-C',$v,'init')
+          Native git @('-C',$v,'remote','add','origin','https://github.com/microsoft/vcpkg.git')
+          Native git @('-C',$v,'fetch','--depth','1','origin',$vcpkgCommit)
+          Native git @('-C',$v,'checkout','--detach','FETCH_HEAD')
+          $actual = (& git -C $v rev-parse HEAD).Trim()
+          if($LASTEXITCODE -ne 0 -or $actual -ne $vcpkgCommit){throw 'Registry commit mismatch'}
+          Native "$v\bootstrap-vcpkg.bat" @('-disableMetrics')
+          Native "$v\vcpkg.exe" @('install','zlib:x64-windows-static','liblzma:x64-windows-static','bzip2:x64-windows-static','--classic','--disable-metrics')
+          & "$v\vcpkg.exe" list | Set-Content "$out\dependency-versions.txt"
+          if($LASTEXITCODE -ne 0){throw 'Dependency inventory failed'}
+          $flags = @('-S',$src,'-B',$build,'-G','Visual Studio 17 2022','-A','x64',"-DCMAKE_TOOLCHAIN_FILE=$v/scripts/buildsystems/vcpkg.cmake",'-DVCPKG_TARGET_TRIPLET=x64-windows-static','-DVCPKG_MANIFEST_MODE=OFF','-DBUILD_SHARED_LIBS=ON','-DMSVC_USE_STATIC_CRT=ON','-DENABLE_TEST=OFF','-DDONT_FAIL_ON_CRC_ERROR=OFF','-DENABLE_TAR=OFF','-DENABLE_CPIO=OFF','-DENABLE_CAT=OFF','-DENABLE_UNZIP=OFF','-DENABLE_INSTALL=OFF','-DENABLE_ZLIB=ON','-DENABLE_LZMA=ON','-DENABLE_BZip2=ON')
+          foreach($flag in @('MBEDTLS','NETTLE','OPENSSL','MD','LIBB2','LZ4','LZO','ZSTD','LIBXML2','BSDXML','EXPAT','WIN32_XMLLITE','PCREPOSIX','PCRE2POSIX','LIBGCC','CNG','ICONV','ACL','XATTR')){$flags += "-DENABLE_$flag=OFF"}
+          Native cmake $flags
+          Copy-Item -LiteralPath "$build\CMakeCache.txt" -Destination $out
+          $config = Get-ChildItem -LiteralPath $build -Filter config.h -File -Recurse | Select-Object -First 1
+          if(-not $config){throw 'Generated config.h missing'}
+          Copy-Item -LiteralPath $config.FullName -Destination "$out\config.h"
+          $cfg = Get-Content -LiteralPath $config.FullName -Raw
+          foreach($macro in @('HAVE_LIBLZMA','HAVE_LIBZ','HAVE_LIBBZ2')){if($cfg -notmatch "(?m)^\s*#\s*define\s+$macro\s+1\b"){throw "Required feature not found: $macro"}}
+          Native cmake @('--build',$build,'--config','Release','--target','archive','--parallel','2')
+          $dlls = @(Get-ChildItem -LiteralPath $build -File -Recurse | Where-Object {$_.Name -in @('archive.dll','libarchive.dll')})
+          if($dlls.Count -ne 1){throw 'Expected exactly one candidate archive DLL'}
+          $dll = $dlls[0]
+          Copy-Item -LiteralPath $dll.FullName -Destination "$out\archive.dll"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if(-not $dumpbin -or -not (Test-Path -LiteralPath $dumpbin)){throw 'dumpbin not located'}
+          foreach($kind in @('headers','dependents','imports','exports')){
+            & $dumpbin "/$kind" "$out\archive.dll" | Set-Content "$out\pe-$kind.txt"
+            if($LASTEXITCODE -ne 0){throw "PE $kind inventory failed"}
+          }
+          if((Get-Content "$out\pe-headers.txt" -Raw) -notmatch '8664 machine'){throw 'Candidate is not x64'}
+          $exports = Get-Content "$out\pe-exports.txt" -Raw
+          foreach($symbol in @('archive_version_string','archive_read_new','archive_read_support_format_7zip','archive_read_support_format_rar','archive_read_support_format_rar5','archive_read_set_seek_callback','archive_read_open2','archive_read_next_header','archive_read_data','archive_read_free')){
+            if($exports -notmatch "\b$symbol\b"){throw "Missing required export: $symbol"}
+          }
+          Copy-Item -LiteralPath "$src\COPYING" -Destination "$out\libarchive-COPYING.txt"
+          foreach($dep in @('zlib','liblzma','bzip2')){
+            Copy-Item -LiteralPath "$v\installed\x64-windows-static\share\$dep\copyright" -Destination "$out\$dep-copyright.txt"
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "$out\archive.dll").Hash
+          $report = [ordered]@{schemaVersion=1;status='candidate';sourceVersion=$version;sourceUrl=$url;sourceSHA256=$sourceSha;sourceTagCommit=$sourceCommit;vcpkgCommit=$vcpkgCommit;triplet='x64-windows-static';dllSHA256=$hash;workflowCommit=$env:GITHUB_SHA;runId=$env:GITHUB_RUN_ID;runnerImage=$env:ImageOS;runnerImageVersion=$env:ImageVersion;cmake=((& cmake --version) -join ' ');buildFlags=$flags;upstreamTestsRun=$false;dllLoaded=$false;dependencyApproved=$false;productionReady=$false}
+          $report | ConvertTo-Json -Depth 5 | Set-Content "$out\candidate-manifest.json"
+          Write-Host '=== ARCHIVE LIBRARY BUILD CANDIDATE ==='
+          $report | ConvertTo-Json -Depth 5
+          Get-Content "$out\dependency-versions.txt"
+          Get-Content "$out\pe-dependents.txt"
+      - name: Upload candidate for review (not a deployment)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: libarchive-3.8.11-win-x64-candidate
+          path: ${{ runner.temp }}/libarchive-review/
+          if-no-files-found: error
+          retention-days: 7

@@ -46,7 +46,7 @@ jobs:
           Native "$v\vcpkg.exe" @('install','zlib:x64-windows-static','liblzma:x64-windows-static','bzip2:x64-windows-static','--classic','--disable-metrics')
           & "$v\vcpkg.exe" list | Set-Content "$out\dependency-versions.txt"
           if($LASTEXITCODE -ne 0){throw 'Dependency inventory failed'}
-          $flags = @('-S',$src,'-B',$build,'-G','Visual Studio 17 2022','-A','x64',"-DCMAKE_TOOLCHAIN_FILE=$v/scripts/buildsystems/vcpkg.cmake",'-DVCPKG_TARGET_TRIPLET=x64-windows-static','-DVCPKG_MANIFEST_MODE=OFF','-DBUILD_SHARED_LIBS=ON','-DMSVC_USE_STATIC_CRT=ON','-DENABLE_TEST=OFF','-DDONT_FAIL_ON_CRC_ERROR=OFF','-DENABLE_TAR=OFF','-DENABLE_CPIO=OFF','-DENABLE_CAT=OFF','-DENABLE_UNZIP=OFF','-DENABLE_INSTALL=OFF','-DENABLE_ZLIB=ON','-DENABLE_LZMA=ON','-DENABLE_BZip2=ON')
+          $flags = @('-S',$src,'-B',$build,'-G','Visual Studio 17 2022','-A','x64',"-DCMAKE_TOOLCHAIN_FILE=$v/scripts/buildsystems/vcpkg.cmake",'-DVCPKG_TARGET_TRIPLET=x64-windows-static','-DVCPKG_MANIFEST_MODE=OFF','-DBUILD_SHARED_LIBS=ON','-DMSVC_USE_STATIC_CRT=ON','-DENABLE_TEST=OFF','-DDONT_FAIL_ON_CRC_ERROR=OFF','-DENABLE_TAR=OFF','-DENABLE_CPIO=OFF','-DENABLE_CAT=OFF','-DENABLE_UNZIP=OFF','-DENABLE_INSTALL=OFF','-DPOSIX_REGEX_LIB=LIBC','-DENABLE_ZLIB=ON','-DENABLE_LZMA=ON','-DENABLE_BZip2=ON')
           foreach($flag in @('MBEDTLS','NETTLE','OPENSSL','MD','LIBB2','LZ4','LZO','ZSTD','LIBXML2','BSDXML','EXPAT','WIN32_XMLLITE','PCREPOSIX','PCRE2POSIX','LIBGCC','CNG','ICONV','ACL','XATTR')){$flags += "-DENABLE_$flag=OFF"}
           Native cmake $flags
           Copy-Item -LiteralPath "$build\CMakeCache.txt" -Destination $out

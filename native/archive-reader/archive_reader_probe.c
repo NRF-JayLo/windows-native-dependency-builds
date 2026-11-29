@@ -1,0 +1,187 @@
+/* Generic bounded, read-only archive callback probe. No filesystem extraction. */
+#define PY_SSIZE_T_CLEAN
+#define Py_LIMITED_API 0x030D0000
+#define WIN32_LEAN_AND_MEAN
+#include <Python.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+#include <archive.h>
+#include <archive_entry.h>
+#ifdef _WIN32
+#include <windows.h>
+typedef HMODULE Library;
+typedef FARPROC Symbol;
+#define lookup GetProcAddress
+#define unload FreeLibrary
+#else
+#include <dlfcn.h>
+typedef void *Library;
+typedef void *Symbol;
+#define lookup dlsym
+#define unload dlclose
+#endif
+#define CHUNK 4096
+#define MAX_SOURCE 65536
+#define PROBE_MAX_INPUT (512*1024)
+#define MAX_OUTPUT 16384
+#define MAX_MEMBER 8192
+#define MAX_MEMBERS 8
+#define MAX_READS 128
+#define MAX_SEEKS 128
+
+typedef struct {
+    struct archive *(*make)(void);
+    int (*filter)(struct archive *);
+    int (*format)(struct archive *);
+    int (*setseek)(struct archive *, archive_seek_callback *);
+    int (*open)(struct archive *, void *, archive_open_callback *, archive_read_callback *, archive_skip_callback *, archive_close_callback *);
+    int (*next)(struct archive *, struct archive_entry **);
+    la_ssize_t (*data)(struct archive *, void *, size_t);
+    int (*free)(struct archive *);
+    const char *(*version)(void);
+    const char *(*name)(struct archive_entry *);
+    __LA_MODE_T (*type)(struct archive_entry *);
+    la_int64_t (*size)(struct archive_entry *);
+    int (*size_set)(struct archive_entry *);
+    int (*encrypted)(struct archive_entry *);
+    const char *(*hardlink)(struct archive_entry *);
+    const char *(*symlink)(struct archive_entry *);
+} Api;
+typedef struct {
+    PyObject *reader, *held;
+    int64_t length, pos, input, input_limit;
+    int reads, seeks, failed;
+} Source;
+static int fail(Source *s, const char *message) {
+    s->failed=1;
+    if(!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,message);
+    return -1;
+}
+static la_ssize_t read_cb(struct archive *a, void *opaque, const void **buffer) {
+    Source *s=(Source *)opaque; (void)a;
+    *buffer=NULL;
+    if(s->failed) return -1;
+    if(s->pos==s->length) return 0;
+    int64_t count=s->length-s->pos;
+    if(count>CHUNK) count=CHUNK;
+    if(s->reads>=MAX_READS || count>s->input_limit-s->input) return fail(s,"source read budget exceeded");
+    ++s->reads; s->input+=count;
+    PyObject *b=PyObject_CallFunction(s->reader,"LL",(long long)s->pos,(long long)count);
+    if(!b) return fail(s,"source callback failed");
+    char *data=NULL; Py_ssize_t size=0;
+    if(PyBytes_AsStringAndSize(b,&data,&size)<0 || size!=count) {
+        Py_DECREF(b); return fail(s,"source callback returned a short or non-bytes read");
+    }
+    Py_XDECREF(s->held); s->held=b;
+    s->pos+=count; *buffer=data; return (la_ssize_t)count;
+}
+static la_int64_t seek_cb(struct archive *a, void *opaque, la_int64_t offset, int whence) {
+    Source *s=(Source *)opaque; (void)a;
+    if(s->failed) return -1;
+    if(s->seeks>=MAX_SEEKS) return fail(s,"source seek budget exceeded");
+    ++s->seeks;
+    int64_t base;
+    if(whence==SEEK_SET) base=0;
+    else if(whence==SEEK_CUR) base=s->pos;
+    else if(whence==SEEK_END) base=s->length;
+    else return fail(s,"invalid seek origin");
+    if(offset < -base || offset > s->length-base) return fail(s,"seek outside source");
+    s->pos=base+offset; return s->pos;
+}
+static Library load_library(PyObject *arg) {
+#ifdef _WIN32
+    Py_ssize_t n=0; wchar_t *path=PyUnicode_AsWideCharString(arg,&n);
+    if(!path) return NULL;
+    if(n<4 || !((path[0]>=L'A'&&path[0]<=L'Z')||(path[0]>=L'a'&&path[0]<=L'z')) || path[1]!=L':' || path[2]!=L'\\' || wcslen(path)!=(size_t)n) {
+        PyMem_Free(path); PyErr_SetString(PyExc_ValueError,"absolute local DLL path required"); return NULL;
+    }
+    Library dll=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+    DWORD error=dll?0:GetLastError(); PyMem_Free(path);
+    if(!dll) PyErr_SetFromWindowsErr((int)error);
+    return dll;
+#else
+    /* Local prototype only; Windows uses the restricted loader above. */
+    PyObject *encoded=PyUnicode_EncodeFSDefault(arg);
+    if(!encoded) return NULL;
+    const char *path=PyBytes_AsString(encoded);
+    Library dll=path&&path[0]=='/'?dlopen(path,RTLD_NOW|RTLD_LOCAL):NULL;
+    Py_DECREF(encoded);
+    if(!dll) PyErr_SetString(PyExc_OSError,"local prototype library load failed");
+    return dll;
+#endif
+}
+static int safe_name(const char *name, size_t *len) {
+    if(!name) return 0;
+    size_t n=0; while(n<256 && name[n]) ++n;
+    if(n==0||n==256||name[0]=='.'||name[n-1]=='.') return 0;
+    for(size_t i=0;i<n;++i){unsigned char c=(unsigned char)name[i]; if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.')) return 0;}
+    char base[5]={0}; size_t i=0; while(i<4 && i<n && name[i]!='.') {char c=name[i];base[i]=(c>='a'&&c<='z')?(char)(c-32):c;++i;}
+    if(i==n || name[i]=='.') {if(!strcmp(base,"CON")||!strcmp(base,"PRN")||!strcmp(base,"AUX")||!strcmp(base,"NUL")||(i==4&&(!memcmp(base,"COM",3)||!memcmp(base,"LPT",3))&&base[3]>='0'&&base[3]<='9')) return 0;}
+    *len=n; return 1;
+}
+static PyObject *read_archive(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *path,*reader,*members=NULL,*seen=NULL,*result=NULL;
+    const char *format; long long length,out_limit,in_limit;
+    if(!PyArg_ParseTuple(args,"OOsLLL",&path,&reader,&format,&length,&out_limit,&in_limit)) return NULL;
+    if(!PyCallable_Check(reader)||length<=0||length>MAX_SOURCE||out_limit<0||out_limit>MAX_OUTPUT||in_limit<=0||in_limit>PROBE_MAX_INPUT) {PyErr_SetString(PyExc_ValueError,"invalid bounded reader parameters");return NULL;}
+    const char *format_symbol=NULL;
+    if(!strcmp(format,"7z")) format_symbol="archive_read_support_format_7zip";
+    else if(!strcmp(format,"rar4")) format_symbol="archive_read_support_format_rar";
+    else if(!strcmp(format,"rar5")) format_symbol="archive_read_support_format_rar5";
+    else if(!strcmp(format,"zip")) format_symbol="archive_read_support_format_zip";
+    else {PyErr_SetString(PyExc_ValueError,"unsupported archive format");return NULL;}
+    Library dll=load_library(path); if(!dll) return NULL;
+    Api api={0}; Source source={0}; source.reader=reader;source.length=length;source.input_limit=in_limit;
+    struct archive *a=NULL; int64_t expanded=0; int count=0;
+#define BIND(field,symbol) do {Symbol p=lookup(dll,symbol);if(!p||sizeof(p)!=sizeof(api.field)){PyErr_SetString(PyExc_RuntimeError,"missing archive API: " symbol);goto done;}memcpy(&api.field,&p,sizeof(p));}while(0)
+    BIND(make,"archive_read_new");BIND(filter,"archive_read_support_filter_none");
+    {Symbol p=lookup(dll,format_symbol);if(!p||sizeof(p)!=sizeof(api.format)){PyErr_SetString(PyExc_RuntimeError,"missing format API");goto done;}memcpy(&api.format,&p,sizeof(p));}
+    BIND(setseek,"archive_read_set_seek_callback");BIND(open,"archive_read_open2");BIND(next,"archive_read_next_header");BIND(data,"archive_read_data");BIND(free,"archive_read_free");BIND(version,"archive_version_string");BIND(name,"archive_entry_pathname_utf8");BIND(type,"archive_entry_filetype");BIND(size,"archive_entry_size");BIND(size_set,"archive_entry_size_is_set");BIND(encrypted,"archive_entry_is_encrypted");BIND(hardlink,"archive_entry_hardlink");BIND(symlink,"archive_entry_symlink");
+#undef BIND
+    const char *version=api.version(); if(!version){PyErr_SetString(PyExc_RuntimeError,"missing version");goto done;}
+#ifdef _WIN32
+    if(strcmp(version,"libarchive 3.8.11")){PyErr_SetString(PyExc_RuntimeError,"unexpected archive library version");goto done;}
+#endif
+    members=PyList_New(0);seen=PySet_New(NULL);if(!members||!seen)goto done;
+    a=api.make();if(!a){PyErr_NoMemory();goto done;}
+    if(api.filter(a)!=ARCHIVE_OK||api.format(a)!=ARCHIVE_OK||api.setseek(a,seek_cb)!=ARCHIVE_OK||api.open(a,&source,NULL,read_cb,NULL,NULL)!=ARCHIVE_OK||source.failed){fail(&source,"archive open failed");goto done;}
+    for(;;){
+        struct archive_entry *entry=NULL; int rc=api.next(a,&entry);
+        if(source.failed)goto done;
+        if(rc==ARCHIVE_EOF)break;
+        if(rc!=ARCHIVE_OK||!entry){fail(&source,"invalid archive header");goto done;}
+        if(++count>MAX_MEMBERS||api.type(entry)!=AE_IFREG||!api.size_set(entry)||api.encrypted(entry)!=0||api.hardlink(entry)||api.symlink(entry)){fail(&source,"unsupported member or member count");goto done;}
+        int64_t size=api.size(entry);
+        if(size<0||size>MAX_MEMBER||size>out_limit-expanded){fail(&source,"member output budget exceeded");goto done;}
+        const char *name=api.name(entry);size_t n;
+        if(!safe_name(name,&n)){fail(&source,"unsafe or unsupported member name");goto done;}
+        char lower[256]; for(size_t i=0;i<n;++i){char c=name[i];lower[i]=(c>='A'&&c<='Z')?(char)(c+32):c;}
+        PyObject *key=PyUnicode_DecodeASCII(lower,(Py_ssize_t)n,"strict");if(!key)goto done;
+        int duplicate=PySet_Contains(seen,key);if(duplicate<0){Py_DECREF(key);goto done;}
+        if(duplicate){Py_DECREF(key);fail(&source,"duplicate member name");goto done;}
+        if(PySet_Add(seen,key)<0){Py_DECREF(key);goto done;}Py_DECREF(key);
+        PyObject *name_obj=PyUnicode_DecodeASCII(name,(Py_ssize_t)n,"strict");if(!name_obj)goto done;
+        PyObject *body=PyBytes_FromStringAndSize(NULL,(Py_ssize_t)size);if(!body){Py_DECREF(name_obj);goto done;}
+        char *dst=PyBytes_AsString(body);if(!dst){Py_DECREF(body);Py_DECREF(name_obj);goto done;}
+        int64_t written=0;
+        while(written<size){size_t ask=(size_t)(size-written);if(ask>CHUNK)ask=CHUNK;la_ssize_t got=api.data(a,dst+written,ask);if(source.failed||got<=0||(size_t)got>ask){Py_DECREF(body);Py_DECREF(name_obj);fail(&source,"member read failed");goto done;}written+=got;}
+        char extra;la_ssize_t trailing=api.data(a,&extra,1);
+        if(source.failed||trailing!=0){Py_DECREF(body);Py_DECREF(name_obj);fail(&source,"member length or CRC mismatch");goto done;}
+        expanded+=written;
+        PyObject *pair=PyTuple_Pack(2,name_obj,body);Py_DECREF(name_obj);Py_DECREF(body);if(!pair)goto done;
+        int append=PyList_Append(members,pair);Py_DECREF(pair);if(append<0)goto done;
+    }
+    if(!count){fail(&source,"empty archive unsupported in probe");goto done;}
+    result=Py_BuildValue("{s:O,s:L,s:L,s:i,s:i,s:s}","members",members,"expandedBytes",(long long)expanded,"sourceBytes",(long long)source.input,"reads",source.reads,"seeks",source.seeks,"library",version);
+done:
+    if(a){int rc=api.free(a);if(result&&(rc!=ARCHIVE_OK||source.failed||PyErr_Occurred())){Py_CLEAR(result);fail(&source,"archive close failed");}}
+    Py_XDECREF(source.held);Py_XDECREF(seen);Py_XDECREF(members);unload(dll);
+    if(!result&&!PyErr_Occurred())PyErr_SetString(PyExc_RuntimeError,"archive probe failed");
+    return result;
+}
+static PyMethodDef methods[]={{"read_archive",read_archive,METH_VARARGS,"Read bounded archive members through a caller-provided exact-range callback."},{NULL,NULL,0,NULL}};
+static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_archive_reader_probe",NULL,-1,methods,NULL,NULL,NULL,NULL};
+PyMODINIT_FUNC PyInit__archive_reader_probe(void){return PyModule_Create(&module);}

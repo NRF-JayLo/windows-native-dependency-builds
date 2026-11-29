@@ -1,0 +1,92 @@
+name: Build CPython archive reader probe Windows x64
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  candidate:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Check out exact public source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and inspect candidate extension
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $root = Join-Path $env:RUNNER_TEMP 'archive-reader-probe'
+          $out = Join-Path $root 'review'
+          New-Item -ItemType Directory -Path $root,$out | Out-Null
+          $version = '3.13.17'
+          $url = "https://api.nuget.org/v3-flatcontainer/python/$version/python.$version.nupkg"
+          $zip = Join-Path $root 'python.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $sdkHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if($sdkHash -ne 'DCE409744B088F94C6E37BA41F8100C384C27E029E843237364C602D30D475E5'){throw 'Python SDK hash mismatch'}
+          Expand-Archive -LiteralPath $zip -DestinationPath "$root\sdk"
+          $archiveSourceZip = "$root\libarchive-source.zip"
+          Invoke-WebRequest -Uri 'https://github.com/libarchive/libarchive/releases/download/v3.8.11/libarchive-3.8.11.zip' -OutFile $archiveSourceZip
+          if((Get-FileHash -LiteralPath $archiveSourceZip).Hash -ne '647CD02966D99033498955D9F6227CFFA6E83899ACC11B50AFAAEA3CBE8861BC'){throw 'Archive headers source hash mismatch'}
+          Expand-Archive -LiteralPath $archiveSourceZip -DestinationPath "$root\headers"
+          $headers = "$root\headers\libarchive-3.8.11\libarchive"
+          foreach($name in @('archive.h','archive_entry.h')){if(-not(Test-Path -LiteralPath "$headers\$name")){throw "Missing header: $name"}}
+          $sdk = "$root\sdk\tools"
+          foreach($p in @("$sdk\include\Python.h","$sdk\libs\python3.lib","$sdk\python.exe")){if(-not(Test-Path -LiteralPath $p)){throw "SDK file missing: $p"}}
+          $source = Join-Path $env:GITHUB_WORKSPACE 'native\archive-reader\archive_reader_probe.c'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if(-not $vs){throw 'MSVC not found'}
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $env:PROBE_HEADERS=$headers; $env:PROBE_SDK=$sdk; $env:PROBE_SOURCE=$source; $env:PROBE_OUT=$out; $env:PROBE_VCVARS=$vcvars
+          $cmd = @'
+          @echo off
+          call "%PROBE_VCVARS%" || exit /b 1
+          cd /d "%PROBE_OUT%" || exit /b 1
+          cl /nologo /LD /O2 /W4 /GS /guard:cf /MD /I"%PROBE_SDK%\include" /I"%PROBE_HEADERS%" "%PROBE_SOURCE%" /link /LIBPATH:"%PROBE_SDK%\libs" python3.lib /OUT:"%PROBE_OUT%\_archive_reader_probe.pyd" /DYNAMICBASE /NXCOMPAT /guard:cf || exit /b 1
+          dumpbin /headers _archive_reader_probe.pyd > pe-headers.txt || exit /b 1
+          dumpbin /dependents _archive_reader_probe.pyd > pe-dependents.txt || exit /b 1
+          dumpbin /imports _archive_reader_probe.pyd > pe-imports.txt || exit /b 1
+          dumpbin /exports _archive_reader_probe.pyd > pe-exports.txt || exit /b 1
+          '@
+          Set-Content -LiteralPath "$root\build.cmd" -Value $cmd -Encoding ascii
+          & cmd.exe /d /c "$root\build.cmd"
+          if($LASTEXITCODE -ne 0){throw 'Native build failed'}
+          $pyd = "$out\_archive_reader_probe.pyd"
+          if((Get-Content "$out\pe-headers.txt" -Raw) -notmatch '8664 machine'){throw 'Not x64'}
+          if((Get-Content "$out\pe-exports.txt" -Raw) -notmatch '\bPyInit__archive_reader_probe\b'){throw 'Missing extension export'}
+          if((Get-Content "$out\pe-dependents.txt" -Raw) -notmatch '(?i)python3\.dll'){throw 'Stable ABI link not verified'}
+          if((Get-Content "$out\pe-dependents.txt" -Raw) -match '(?i)ole32\.dll|user32\.dll|python313\.dll'){throw 'Unexpected direct dependency'}
+          # Read-only retrieval of the exact previous public build artifact; no evidence.
+          $archiveZip = "$root\archive-candidate.zip"
+          $artifactApi = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts/15292191976/zip"
+          Invoke-WebRequest -Uri $artifactApi -Headers @{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json'} -OutFile $archiveZip
+          if((Get-FileHash -LiteralPath $archiveZip).Hash -ne '12E8C15845630BA1DBE8D76B2BD41743CCBECAB5193B612ECBA3E681BE3E67F3'){throw 'Archive artifact hash mismatch'}
+          Expand-Archive -LiteralPath $archiveZip -DestinationPath "$root\archive"
+          $dll = "$root\archive\archive.dll"
+          if((Get-FileHash -LiteralPath $dll).Hash -ne 'C39E3914FB09F13A0922BD52CBFEA1C8F24C7E921D3270BEB5542B4FEF6B62C7'){throw 'Archive DLL hash mismatch'}
+          $test = Join-Path $env:GITHUB_WORKSPACE 'native\archive-reader\test_reader.py'
+          & "$sdk\python.exe" -I -B -S $test $out $dll | Tee-Object -FilePath "$out\hosted-reader-results.json"
+          if($LASTEXITCODE -ne 0){throw 'Hosted reader smoke failed'}
+          $tests = Get-Content "$out\hosted-reader-results.json" -Raw | ConvertFrom-Json
+          if($tests.passed -ne 15 -or $tests.library -ne 'libarchive 3.8.11'){throw 'Unexpected hosted reader results'}
+          Copy-Item -LiteralPath $test -Destination $out
+          Remove-Item -Path "$out\*.obj","$out\*.exp","$out\*.lib" -ErrorAction SilentlyContinue
+          Copy-Item -LiteralPath $source -Destination $out
+          $manifest=[ordered]@{schemaVersion=1;status='candidate';architecture='win-x64';pythonSdkVersion=$version;pythonSdkUrl=$url;pythonSdkSHA256=$sdkHash;limitedApi='0x030D0000';sourceSHA256=(Get-FileHash -LiteralPath $source).Hash;pydSHA256=(Get-FileHash -LiteralPath $pyd).Hash;pydBytes=(Get-Item -LiteralPath $pyd).Length;workflowCommit=$env:GITHUB_SHA;runId=$env:GITHUB_RUN_ID;runnerImageVersion=$env:ImageVersion;hostedImportPassed=$true;hostedReaderChecks=15;archiveDLLSHA256='C39E3914FB09F13A0922BD52CBFEA1C8F24C7E921D3270BEB5542B4FEF6B62C7';lpacTested=$false;archiveLoaded=$true;approved=$false}
+          $manifest | ConvertTo-Json | Set-Content "$out\candidate-manifest.json"
+          Write-Host '=== ARCHIVE READER PROBE CANDIDATE ==='
+          $manifest | ConvertTo-Json
+          Get-Content "$out\pe-dependents.txt"
+      - name: Upload candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: archive-reader-probe-cp313-abi3-win-x64-candidate
+          path: ${{ runner.temp }}/archive-reader-probe/review/
+          if-no-files-found: error
+          retention-days: 7

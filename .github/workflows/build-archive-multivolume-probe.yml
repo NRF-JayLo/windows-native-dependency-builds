@@ -1,4 +1,4 @@
-name: Build CPython native multivolume reader Windows x64
+name: Build CPython native streaming reader Windows x64
 on:
   workflow_dispatch:
 permissions:
@@ -6,6 +6,7 @@ permissions:
   actions: read
 jobs:
   candidate:
+    if: github.repository == 'NRF-JayLo/windows-native-dependency-builds' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
@@ -20,7 +21,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $root = Join-Path $env:RUNNER_TEMP 'archive-multivolume-probe'
+          $root = Join-Path $env:RUNNER_TEMP 'archive-streaming-probe'
           $out = Join-Path $root 'review'
           New-Item -ItemType Directory -Path $root,$out | Out-Null
           $version = '3.13.17'
@@ -82,17 +83,23 @@ jobs:
           $multi = Get-Content "$out\hosted-multivolume-results.json" -Raw | ConvertFrom-Json
           if($multi.passed -ne 15 -or $multi.library -ne 'libarchive 3.8.11' -or $multi.memberBytes -ne 4200){throw 'Unexpected hosted multivolume results'}
           Copy-Item -LiteralPath $multiTest -Destination $out
+          $streamTest = Join-Path $env:GITHUB_WORKSPACE 'native\archive-reader\test_streaming_output.py'
+          & "$sdk\python.exe" -I -B -S $streamTest $out $dll | Tee-Object -FilePath "$out\hosted-streaming-results.json"
+          if($LASTEXITCODE -ne 0){throw 'Hosted streaming tests failed'}
+          $stream = Get-Content "$out\hosted-streaming-results.json" -Raw | ConvertFrom-Json
+          if($stream.status -ne 'PASS' -or $stream.passed -ne 20 -or $stream.library -ne 'libarchive 3.8.11' -or $stream.outputChunkLimit -ne 1024 -or $stream.lpacTested -ne $false -or $stream.approved -ne $false){throw 'Unexpected hosted streaming results'}
+          Copy-Item -LiteralPath $streamTest -Destination $out
           Remove-Item -Path "$out\*.obj","$out\*.exp","$out\*.lib" -ErrorAction SilentlyContinue
           Copy-Item -LiteralPath $source -Destination $out
-          $manifest=[ordered]@{schemaVersion=1;status='candidate';architecture='win-x64';pythonSdkVersion=$version;pythonSdkUrl=$url;pythonSdkSHA256=$sdkHash;limitedApi='0x030D0000';sourceSHA256=(Get-FileHash -LiteralPath $source).Hash;pydSHA256=(Get-FileHash -LiteralPath $pyd).Hash;pydBytes=(Get-Item -LiteralPath $pyd).Length;workflowCommit=$env:GITHUB_SHA;runId=$env:GITHUB_RUN_ID;runnerImageVersion=$env:ImageVersion;hostedImportPassed=$true;hostedReaderChecks=15;hostedMultiVolumeChecks=15;nativeRar4VolumeCount=2;archiveDLLSHA256='C39E3914FB09F13A0922BD52CBFEA1C8F24C7E921D3270BEB5542B4FEF6B62C7';lpacTested=$false;archiveLoaded=$true;approved=$false}
+          $manifest=[ordered]@{schemaVersion=1;status='candidate';architecture='win-x64';pythonSdkVersion=$version;pythonSdkUrl=$url;pythonSdkSHA256=$sdkHash;limitedApi='0x030D0000';sourceSHA256=(Get-FileHash -LiteralPath $source).Hash;pydSHA256=(Get-FileHash -LiteralPath $pyd).Hash;pydBytes=(Get-Item -LiteralPath $pyd).Length;workflowCommit=$env:GITHUB_SHA;runId=$env:GITHUB_RUN_ID;runnerImageVersion=$env:ImageVersion;hostedImportPassed=$true;hostedReaderChecks=15;hostedMultiVolumeChecks=15;hostedStreamingChecks=20;streamingOutputChunkLimit=1024;trustedExpansionEnforcement=$false;nativeRar4VolumeCount=2;archiveDLLSHA256='C39E3914FB09F13A0922BD52CBFEA1C8F24C7E921D3270BEB5542B4FEF6B62C7';lpacTested=$false;archiveLoaded=$true;approved=$false}
           $manifest | ConvertTo-Json | Set-Content "$out\candidate-manifest.json"
-          Write-Host '=== NATIVE MULTIVOLUME PROBE CANDIDATE ==='
+          Write-Host '=== NATIVE STREAMING PROBE CANDIDATE ==='
           $manifest | ConvertTo-Json
           Get-Content "$out\pe-dependents.txt"
       - name: Upload candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: archive-multivolume-probe-cp313-abi3-win-x64-candidate
-          path: ${{ runner.temp }}/archive-multivolume-probe/review/
+          name: archive-streaming-probe-cp313-abi3-win-x64-candidate
+          path: ${{ runner.temp }}/archive-streaming-probe/review/
           if-no-files-found: error
           retention-days: 7

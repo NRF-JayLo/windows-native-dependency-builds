@@ -23,6 +23,7 @@ typedef void *Symbol;
 #define unload dlclose
 #endif
 #define CHUNK 4096
+#define OUTPUT_CHUNK 1024
 #define MAX_SOURCE 65536
 #define PROBE_MAX_INPUT (512*1024)
 #define MAX_OUTPUT 16384
@@ -131,11 +132,22 @@ static int safe_name(const char *name, size_t *len) {
     if(i==n || name[i]=='.') {if(!strcmp(base,"CON")||!strcmp(base,"PRN")||!strcmp(base,"AUX")||!strcmp(base,"NUL")||(i==4&&(!memcmp(base,"COM",3)||!memcmp(base,"LPT",3))&&base[3]>='0'&&base[3]<='9')) return 0;}
     *len=n; return 1;
 }
-static PyObject *read_archive(PyObject *self, PyObject *args) {
-    (void)self;
-    PyObject *path,*reader,*members=NULL,*seen=NULL,*result=NULL,*volumes=Py_None;
+/* Sink callbacks are synchronous. No receipt or success is implied by an end
+   event: the caller must abort on ANY exception, and only finish after return. */
+static int emit(Source *source, PyObject *sink, const char *event, PyObject *value) {
+    PyObject *ack=PyObject_CallFunction(sink,"sO",event,value);
+    if(!ack) return fail(source,"output sink callback failed");
+    if(ack!=Py_None){Py_DECREF(ack);return fail(source,"output sink must return None");}
+    Py_DECREF(ack);
+    return 0;
+}
+static PyObject *read_archive_impl(PyObject *args, int streaming) {
+    PyObject *path,*reader,*members=NULL,*seen=NULL,*result=NULL,*volumes=Py_None,*sink=NULL;
     const char *format; long long length,out_limit,in_limit;
-    if(!PyArg_ParseTuple(args,"OOsLLL|O",&path,&reader,&format,&length,&out_limit,&in_limit,&volumes)) return NULL;
+    if(streaming){
+        if(!PyArg_ParseTuple(args,"OOsLLLO|O",&path,&reader,&format,&length,&out_limit,&in_limit,&sink,&volumes)) return NULL;
+        if(!PyCallable_Check(sink)){PyErr_SetString(PyExc_ValueError,"callable output sink required");return NULL;}
+    }else if(!PyArg_ParseTuple(args,"OOsLLL|O",&path,&reader,&format,&length,&out_limit,&in_limit,&volumes)) return NULL;
     if(!PyCallable_Check(reader)||length<=0||length>MAX_SOURCE||out_limit<0||out_limit>MAX_OUTPUT||in_limit<=0||in_limit>PROBE_MAX_INPUT) {PyErr_SetString(PyExc_ValueError,"invalid bounded reader parameters");return NULL;}
     const char *format_symbol=NULL;
     if(!strcmp(format,"7z")) format_symbol="archive_read_support_format_7zip";
@@ -186,6 +198,27 @@ static PyObject *read_archive(PyObject *self, PyObject *args) {
         if(duplicate){Py_DECREF(key);fail(&source,"duplicate member name");goto done;}
         if(PySet_Add(seen,key)<0){Py_DECREF(key);goto done;}Py_DECREF(key);
         PyObject *name_obj=PyUnicode_DecodeASCII(name,(Py_ssize_t)n,"strict");if(!name_obj)goto done;
+        if(streaming){
+            /* Member names are untrusted metadata, never output paths. */
+            if(emit(&source,sink,"begin",name_obj)<0){Py_DECREF(name_obj);goto done;}
+            Py_DECREF(name_obj);
+            char chunk[OUTPUT_CHUNK];
+            int64_t written=0;
+            while(written<size){
+                size_t ask=(size_t)(size-written);if(ask>OUTPUT_CHUNK)ask=OUTPUT_CHUNK;
+                la_ssize_t got=api.data(a,chunk,ask);
+                if(source.failed||got<=0||(size_t)got>ask){fail(&source,"member read failed");goto done;}
+                PyObject *payload=PyBytes_FromStringAndSize(chunk,(Py_ssize_t)got);if(!payload)goto done;
+                int emitted=emit(&source,sink,"data",payload);Py_DECREF(payload);
+                if(emitted<0)goto done;
+                written+=got;
+            }
+            char extra;la_ssize_t trailing=api.data(a,&extra,1);
+            if(source.failed||trailing!=0){fail(&source,"member length or CRC mismatch");goto done;}
+            if(emit(&source,sink,"end",Py_None)<0)goto done;
+            expanded+=written;
+            continue;
+        }
         PyObject *body=PyBytes_FromStringAndSize(NULL,(Py_ssize_t)size);if(!body){Py_DECREF(name_obj);goto done;}
         char *dst=PyBytes_AsString(body);if(!dst){Py_DECREF(body);Py_DECREF(name_obj);goto done;}
         int64_t written=0;
@@ -198,13 +231,21 @@ static PyObject *read_archive(PyObject *self, PyObject *args) {
     }
     if(!count){fail(&source,"empty archive unsupported in probe");goto done;}
     if(multi&&(!parts[0].volume_reads||!parts[1].volume_reads)){fail(&source,"declared volume not read");goto done;}
-    result=Py_BuildValue("{s:O,s:L,s:L,s:i,s:i,s:s}","members",members,"expandedBytes",(long long)expanded,"sourceBytes",(long long)source.input,"reads",source.reads,"seeks",source.seeks,"library",version);
+    if(streaming)
+        result=Py_BuildValue("{s:i,s:L,s:L,s:i,s:i,s:s}","memberCount",count,"expandedBytes",(long long)expanded,"sourceBytes",(long long)source.input,"reads",source.reads,"seeks",source.seeks,"library",version);
+    else
+        result=Py_BuildValue("{s:O,s:L,s:L,s:i,s:i,s:s}","members",members,"expandedBytes",(long long)expanded,"sourceBytes",(long long)source.input,"reads",source.reads,"seeks",source.seeks,"library",version);
 done:
     if(a){int rc=api.free(a);if(result&&(rc!=ARCHIVE_OK||source.failed||PyErr_Occurred())){Py_CLEAR(result);fail(&source,"archive close failed");}}
     Py_XDECREF(source.held);Py_XDECREF(parts[0].held);Py_XDECREF(parts[1].held);Py_XDECREF(seen);Py_XDECREF(members);unload(dll);
     if(!result&&!PyErr_Occurred())PyErr_SetString(PyExc_RuntimeError,"archive probe failed");
     return result;
 }
-static PyMethodDef methods[]={{"read_archive",read_archive,METH_VARARGS,"Read bounded archive members through a caller-provided exact-range callback."},{NULL,NULL,0,NULL}};
+static PyObject *read_archive(PyObject *self, PyObject *args){(void)self;return read_archive_impl(args,0);}
+static PyObject *stream_archive(PyObject *self, PyObject *args){(void)self;return read_archive_impl(args,1);}
+static PyMethodDef methods[]={
+    {"read_archive",read_archive,METH_VARARGS,"Read bounded archive members through a caller-provided exact-range callback."},
+    {"stream_archive",stream_archive,METH_VARARGS,"Stream bounded member chunks to a synchronous begin/data/end sink; abort on any error."},
+    {NULL,NULL,0,NULL}};
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_archive_reader_probe",NULL,-1,methods,NULL,NULL,NULL,NULL};
 PyMODINIT_FUNC PyInit__archive_reader_probe(void){return PyModule_Create(&module);}
